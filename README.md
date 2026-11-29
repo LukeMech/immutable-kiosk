@@ -119,6 +119,9 @@ A pull request publishes `:pr-<number>` and keeps its ISOs as run artifacts
 (7 days), and so does a hand-started run on another branch (`:test-<branch>`).
 The installed system follows that tag. Dependabot's and forks' PRs only build;
 the `dev` → `main` PR builds nothing, since `dev`'s own run published it.
+Dependabot opens its PRs against `dev`. Every `main` build (push, the
+1st/15th cron, by hand) also rebuilds `dev`, which publishes only if its
+packages changed, so the dev channel gets the same Fedora updates.
 Needs the repo secret **`SIGNING_SECRET`** (the same cosign key as
 immutable-sbc / lm-server).
 

@@ -1,14 +1,17 @@
 # https://docs.github.com/github/administering-a-repository/configuration-options-for-dependency-updates
 # docker: tags float on purpose; kept for any future digest pin.
+# PRs go to dev (tested there, then released with it); config is read from main.
 
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "dev"
     schedule:
       interval: "weekly"
 
   - package-ecosystem: "docker"
     directory: "/"
+    target-branch: "dev"
     schedule:
       interval: "weekly"

@@ -6,7 +6,9 @@ name: Build container image
 #   dev branch  -> :dev     + one rolling pre-release (v<fedora>.<commit>);
 #   main        -> :latest  + a release (v<fedora>.<date>[.N]).
 # A main push with a pre-release's exact tree (dev merged) builds nothing:
-# promote.yml promotes the tested image.
+# promote.yml promotes the tested image. Every main build (push, cron, by
+# hand) also rebuilds dev (refresh): dev gets the same Fedora updates,
+# published only if its packages changed.
 # Not released, ISOs kept as run artifacts (the installed system follows the tag):
 #   pull request            -> :pr-<number>;
 #   by hand on other branch -> :test-<branch>.
@@ -26,6 +28,11 @@ on:
     branches: [main, dev]
     paths-ignore: *ignored
   workflow_dispatch:
+    inputs:
+      refresh:
+        description: "Publish only if packages changed (as cron does)"
+        type: boolean
+        default: false
 
 env:
   IMAGE_REGISTRY: "ghcr.io/${{ github.repository_owner }}"  # do not edit
@@ -191,6 +198,8 @@ jobs:
         if: needs.discover.outputs.channel == 'stable' || needs.discover.outputs.channel == 'dev'
         env:
           GH_TOKEN: ${{ github.token }}
+          REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.refresh }}
+          RELEASE_TAG: ${{ needs.discover.outputs.release_tag }}
         run: |
           set -euo pipefail
           NEW_IMAGE="${IMAGE_NAME}:${DEFAULT_TAG}"
@@ -210,7 +219,14 @@ jobs:
                        sed -e "s|^|${IMAGE_REGISTRY}/${IMAGE_NAME}:latest-|p" -e "s|:latest-|:dev-|")
           fi
           ./scripts/diff-packages.sh "${PREV_IMAGE}" "${NEW_IMAGE}" "${PKG_CHANGELOG}" "${PKG_CHANGELOG%.md}.tsv"
-          if grep -qx 'No package changes\.' "${PKG_CHANGELOG}"; then
+          # The changelog stays against stable; a refresh is judged against
+          # this commit's own image (none yet: changed).
+          DECIDE="${PKG_CHANGELOG}"
+          if [[ "${REFRESH}" == "true" ]]; then
+            DECIDE=/tmp/package-diff-own.md
+            ./scripts/diff-packages.sh "${IMAGE_REGISTRY}/${IMAGE_NAME}:${RELEASE_TAG}" "${NEW_IMAGE}" "${DECIDE}" /tmp/package-diff-own.tsv
+          fi
+          if grep -qx 'No package changes\.' "${DECIDE}"; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -226,12 +242,15 @@ jobs:
             /tmp/package-changelog-${{ matrix.variant }}.tsv
           retention-days: 1
 
-      # Not when never pushed, nor when a scheduled run found no package change.
+      # Not when never pushed, nor when a scheduled or refresh run found no
+      # package change.
       - name: Decide whether to push
         id: publish
+        env:
+          ONLY_IF_CHANGED: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.refresh) }}
         run: |
           if [[ "${{ needs.discover.outputs.channel }}" == "none" ]] ||
-             [[ "${{ github.event_name }}" == "schedule" && "${{ steps.check-changes.outputs.changed }}" == "false" ]]; then
+             [[ "${ONLY_IF_CHANGED}" == "true" && "${{ steps.check-changes.outputs.changed }}" == "false" ]]; then
             echo "push=false" >> "$GITHUB_OUTPUT"
           else
             echo "push=true" >> "$GITHUB_OUTPUT"
@@ -463,6 +482,31 @@ jobs:
       image_tag: ${{ needs.discover.outputs.image_tag }}
     permissions:
       contents: write
+
+  # Same Fedora updates on dev: dispatched (a GITHUB_TOKEN push would not
+  # start a run), with build.yml from dev. Skipped while a dev run is going:
+  # it builds them anyway, and the refresh would cancel it.
+  refresh-dev:
+    name: Rebuild dev
+    needs: discover
+    if: needs.discover.outputs.channel == 'stable' && needs.discover.outputs.released_as == ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch build.yml on dev
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ACTIVE=$(gh run list --repo "${REPO}" --workflow build.yml --branch dev --limit 20 \
+                     --json status,event --jq '[.[] | select(.event != "pull_request" and .status != "completed")] | length')
+          if (( ACTIVE > 0 )); then
+            echo "A dev run is in progress; it picks up the updates itself."
+            exit 0
+          fi
+          gh workflow run build.yml --repo "${REPO}" --ref dev -f refresh=true
 
   promote:
     name: Promote ${{ needs.discover.outputs.promote_tag }} to stable
