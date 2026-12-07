@@ -485,7 +485,8 @@ jobs:
 
   # Same Fedora updates on dev: dispatched (a GITHUB_TOKEN push would not
   # start a run), with build.yml from dev. Skipped while a dev run is going:
-  # it builds them anyway, and the refresh would cancel it.
+  # it builds them anyway, and the refresh would cancel it. Skipped with no
+  # dev branch (deleted after its merge): nothing on it to rebuild.
   refresh-dev:
     name: Rebuild dev
     needs: discover
@@ -500,6 +501,10 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          if ! gh api "repos/${REPO}/branches/dev" --silent 2>/dev/null; then
+            echo "::notice::No dev branch; nothing to rebuild."
+            exit 0
+          fi
           ACTIVE=$(gh run list --repo "${REPO}" --workflow build.yml --branch dev --limit 20 \
                      --json status,event --jq '[.[] | select(.event != "pull_request" and .status != "completed")] | length')
           if (( ACTIVE > 0 )); then
