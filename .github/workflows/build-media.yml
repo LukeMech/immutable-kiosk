@@ -42,7 +42,8 @@ env:
   LOCAL_REGISTRY: "localhost:5000"
 
 concurrency:
-  group: build-media-${{ github.ref || github.run_id }}
+  # Per image tag: main's stable and dev-channel ISOs build side by side.
+  group: build-media-${{ inputs.image_tag || 'latest' }}-${{ github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
