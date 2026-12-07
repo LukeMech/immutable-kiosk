@@ -8,7 +8,8 @@ name: Build container image
 # A main push with a pre-release's exact tree (dev merged) builds nothing:
 # promote.yml promotes the tested image. Every main build (push, cron, by
 # hand) also rebuilds dev (refresh): dev gets the same Fedora updates,
-# published only if its packages changed.
+# published only if its packages changed. With no dev branch (deleted after
+# its merge), main is rebuilt for the dev channel instead (dev_channel).
 # Not released, ISOs kept as run artifacts (the installed system follows the tag):
 #   pull request            -> :pr-<number>;
 #   by hand on other branch -> :test-<branch>.
@@ -33,12 +34,17 @@ on:
         description: "Publish only if packages changed (as cron does)"
         type: boolean
         default: false
+      dev_channel:
+        description: "Publish to the dev channel (:dev + pre-release), whatever the branch"
+        type: boolean
+        default: false
 
 env:
   IMAGE_REGISTRY: "ghcr.io/${{ github.repository_owner }}"  # do not edit
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
+  # A dev_channel run is dev's, not its branch's: it must not cancel main.
+  group: ${{ github.workflow }}-${{ inputs.dev_channel && 'refs/heads/dev' || github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -66,6 +72,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CAN_SIGN: ${{ secrets.SIGNING_SECRET != '' }}
+          DEV_CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.dev_channel }}
         run: |
           set -euo pipefail
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
@@ -75,6 +82,8 @@ jobs:
             else
               CHANNEL=none; IMAGE_TAG=latest
             fi
+          elif [[ "${DEV_CHANNEL}" == "true" ]]; then
+            CHANNEL=dev; IMAGE_TAG=dev
           elif [[ "${{ github.ref }}" == "refs/heads/${{ github.event.repository.default_branch }}" ]]; then
             CHANNEL=stable; IMAGE_TAG=latest
           elif [[ "${{ github.ref }}" == "refs/heads/dev" ]]; then
@@ -199,6 +208,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.refresh }}
+          DEV_CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.dev_channel }}
           RELEASE_TAG: ${{ needs.discover.outputs.release_tag }}
         run: |
           set -euo pipefail
@@ -220,11 +230,14 @@ jobs:
           fi
           ./scripts/diff-packages.sh "${PREV_IMAGE}" "${NEW_IMAGE}" "${PKG_CHANGELOG}" "${PKG_CHANGELOG%.md}.tsv"
           # The changelog stays against stable; a refresh is judged against
-          # this commit's own image (none yet: changed).
+          # this commit's own image (none yet: changed). A dev_channel build
+          # of another branch against :dev, what dev devices run now.
           DECIDE="${PKG_CHANGELOG}"
           if [[ "${REFRESH}" == "true" ]]; then
+            BASE_TAG="${RELEASE_TAG}"
+            [[ "${DEV_CHANNEL}" == "true" ]] && BASE_TAG=dev
             DECIDE=/tmp/package-diff-own.md
-            ./scripts/diff-packages.sh "${IMAGE_REGISTRY}/${IMAGE_NAME}:${RELEASE_TAG}" "${NEW_IMAGE}" "${DECIDE}" /tmp/package-diff-own.tsv
+            ./scripts/diff-packages.sh "${IMAGE_REGISTRY}/${IMAGE_NAME}:${BASE_TAG}" "${NEW_IMAGE}" "${DECIDE}" /tmp/package-diff-own.tsv
           fi
           if grep -qx 'No package changes\.' "${DECIDE}"; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -386,7 +399,7 @@ jobs:
           : > changelog.md
           if [[ "${CHANNEL}" == "dev" ]]; then
             {
-              echo "> Testing build (**dev** channel, \`dev\` branch): every newer change replaces it."
+              echo "> Testing build (**dev** channel, \`${{ github.ref_name }}\` branch): every newer change replaces it."
               echo "> It becomes stable when \`dev\` is merged into \`main\`, or when *Pre-release* is unchecked."
               echo
             } >> changelog.md
@@ -485,7 +498,8 @@ jobs:
 
   # Same Fedora updates on dev: dispatched (a GITHUB_TOKEN push would not
   # start a run), with build.yml from dev. Skipped while a dev run is going:
-  # it builds them anyway, and the refresh would cancel it.
+  # it builds them anyway, and the refresh would cancel it. With no dev
+  # branch (deleted after its merge), main is rebuilt for the dev channel.
   refresh-dev:
     name: Rebuild dev
     needs: discover
@@ -494,12 +508,18 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Dispatch build.yml on dev
+      - name: Dispatch build.yml for dev
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          MAIN: ${{ github.ref_name }}  # this job runs on main builds only
         run: |
           set -euo pipefail
+          if ! gh api "repos/${REPO}/branches/dev" --silent 2>/dev/null; then
+            echo "::notice::No dev branch: rebuilding ${MAIN} for the dev channel."
+            gh workflow run build.yml --repo "${REPO}" --ref "${MAIN}" -f refresh=true -f dev_channel=true
+            exit 0
+          fi
           ACTIVE=$(gh run list --repo "${REPO}" --workflow build.yml --branch dev --limit 20 \
                      --json status,event --jq '[.[] | select(.event != "pull_request" and .status != "completed")] | length')
           if (( ACTIVE > 0 )); then
